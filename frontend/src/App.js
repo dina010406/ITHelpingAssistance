@@ -1,309 +1,474 @@
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import "./App.css";
 
 const API_URL = (
   process.env.REACT_APP_API_URL || "http://localhost:5000"
 ).replace(/\/$/, "");
 
-async function apiRequest(path, options = {}, token = null) {
+const getToken = () => localStorage.getItem("iha_token");
+
+async function apiRequest(endpoint, options = {}) {
+  const isFormData = options.body instanceof FormData;
+
   const headers = {
-    "Content-Type": "application/json",
-    ...options.headers
+    ...(options.body && !isFormData
+      ? { "Content-Type": "application/json" }
+      : {}),
+    ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
+    ...options.headers,
   };
 
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-
-  const response = await fetch(`${API_URL}${path}`, {
+  const response = await fetch(`${API_URL}${endpoint}`, {
     ...options,
-    headers
+    headers,
   });
 
-  const data = await response.json().catch(() => ({}));
+  const text = await response.text();
+  let data = {};
 
-  if (!response.ok) {
-    throw new Error(data.message || "Something went wrong.");
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { message: text || "The server returned an invalid response." };
+  }
+
+  if (!response.ok || data.success === false) {
+    throw new Error(
+      data.message || data.error || `Request failed (${response.status})`
+    );
   }
 
   return data;
 }
 
-function App() {
-  const [token, setToken] = useState(
-    () => localStorage.getItem("iha_token") || ""
-  );
+/* Extract the answer from different possible AI response structures. */
+function normalizeAIResponse(payload) {
+  const result = payload?.result ?? payload?.data?.result ?? payload?.data ?? payload;
 
+  if (typeof result === "string") {
+    return {
+      found: true,
+      title: "Troubleshooting Solution",
+      answer: result,
+      steps: [],
+      source: "Local Document RAG (Ollama)",
+    };
+  }
+
+  const answer =
+    result?.answer ??
+    result?.solution ??
+    result?.response ??
+    result?.output ??
+    result?.text ??
+    result?.message ??
+    payload?.answer ??
+    payload?.message ??
+    "";
+
+  const steps = Array.isArray(result?.steps) ? result.steps : [];
+
+  return {
+    found: result?.found !== false,
+    title: result?.title || "Recommended Troubleshooting Solution",
+    answer: typeof answer === "string" ? answer : "",
+    steps,
+    source: result?.source || "Local Document RAG (Ollama)",
+    sources: Array.isArray(result?.sources) ? result.sources : [],
+    cached: Boolean(result?.cached),
+  };
+}
+
+function App() {
+  const [token, setToken] = useState(getToken());
   const [user, setUser] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem("iha_user")) || null;
+      return JSON.parse(localStorage.getItem("iha_user") || "null");
     } catch {
       return null;
     }
   });
 
+  const [activePage, setActivePage] = useState("overview");
   const [authMode, setAuthMode] = useState("login");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
   const [authForm, setAuthForm] = useState({
     name: "",
     email: "",
-    password: ""
+    password: "",
   });
 
   const [tickets, setTickets] = useState([]);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [category, setCategory] = useState("Hardware");
-  const [priority, setPriority] = useState("Medium");
-  const [search, setSearch] = useState("");
+  const [ticketForm, setTicketForm] = useState({
+    title: "",
+    description: "",
+    category: "Hardware",
+    priority: "Medium",
+  });
 
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
+  const [aiIssue, setAiIssue] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResult, setAiResult] = useState(null);
 
-  const isStaff = user?.role === "admin" || user?.role === "technician";
+  const [documents, setDocuments] = useState([]);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
 
-  // Load tickets from MongoDB through the backend
-  const loadTickets = async () => {
+  const isStaff =
+    user?.role === "admin" || user?.role === "technician";
+
+  const clearMessages = () => {
+    setError("");
+    setSuccess("");
+  };
+
+  const loadTickets = useCallback(async () => {
     try {
-      setLoading(true);
-      const data = await apiRequest("/api/tickets", {}, token);
-      setTickets(data.tickets || []);
-      setError("");
+      const data = await apiRequest("/api/tickets");
+      const list = Array.isArray(data)
+        ? data
+        : data.tickets || data.data?.tickets || data.data || [];
+
+      setTickets(Array.isArray(list) ? list : []);
     } catch (err) {
       setError(err.message);
-    } finally {
-      setLoading(false);
     }
-  };
+  }, []);
+
+  const loadDocuments = useCallback(async () => {
+    if (!isStaff) {
+      setDocuments([]);
+      return;
+    }
+
+    try {
+      const data = await apiRequest("/api/documents");
+      const list = Array.isArray(data)
+        ? data
+        : data.documents || data.data?.documents || data.data || [];
+
+      setDocuments(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, [isStaff]);
 
   useEffect(() => {
     if (token) {
       loadTickets();
-    } else {
-      setTickets([]);
+      loadDocuments();
     }
-    // Load tickets whenever authentication changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, loadTickets, loadDocuments]);
 
-  // Login or register
-  const handleAuth = async (event) => {
+  async function handleAuth(event) {
     event.preventDefault();
-    setError("");
-    setMessage("");
+    clearMessages();
     setLoading(true);
 
     try {
       const endpoint =
-        authMode === "register"
-          ? "/api/auth/register"
-          : "/api/auth/login";
+        authMode === "login"
+          ? "/api/auth/login"
+          : "/api/auth/register";
 
-      const payload =
-        authMode === "register"
-          ? authForm
-          : {
+      const body =
+        authMode === "login"
+          ? {
               email: authForm.email,
-              password: authForm.password
-            };
+              password: authForm.password,
+            }
+          : authForm;
 
       const data = await apiRequest(endpoint, {
         method: "POST",
-        body: JSON.stringify(payload)
+        body: JSON.stringify(body),
       });
 
-      localStorage.setItem("iha_token", data.token);
-      localStorage.setItem("iha_user", JSON.stringify(data.user));
+      const receivedToken =
+        data.token || data.data?.token || data.result?.token;
 
-      setToken(data.token);
-      setUser(data.user);
-      setAuthForm({ name: "", email: "", password: "" });
-      setMessage(data.message || "Authentication successful.");
+      const receivedUser =
+        data.user || data.data?.user || data.result?.user;
+
+      if (!receivedToken) {
+        throw new Error(
+          data.message ||
+            "Authentication succeeded, but the server did not return a token."
+        );
+      }
+
+      localStorage.setItem("iha_token", receivedToken);
+      setToken(receivedToken);
+
+      if (receivedUser) {
+        localStorage.setItem("iha_user", JSON.stringify(receivedUser));
+        setUser(receivedUser);
+      }
+
+      setSuccess("Successfully logged in.");
+      setActivePage("overview");
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  };
+  }
 
-  // Logout
-  const logout = () => {
+  function logout() {
     localStorage.removeItem("iha_token");
     localStorage.removeItem("iha_user");
-    setToken("");
+    setToken(null);
     setUser(null);
     setTickets([]);
-    setMessage("You have logged out.");
-    setError("");
-  };
+    setDocuments([]);
+    setAiResult(null);
+    setActivePage("overview");
+    clearMessages();
+  }
 
-  // Create ticket in MongoDB
-  const addTicket = async (event) => {
+  async function createTicket(event) {
     event.preventDefault();
-    setError("");
-    setMessage("");
-
-    if (title.trim().length < 5 || description.trim().length < 10) {
-      setError("Title must have at least 5 characters and description at least 10.");
-      return;
-    }
+    clearMessages();
+    setLoading(true);
 
     try {
-      setLoading(true);
+      await apiRequest("/api/tickets", {
+        method: "POST",
+        body: JSON.stringify(ticketForm),
+      });
 
-      await apiRequest(
-        "/api/tickets",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            title: title.trim(),
-            description: description.trim(),
-            category,
-            priority
-          })
-        },
-        token
-      );
+      setTicketForm({
+        title: "",
+        description: "",
+        category: "Hardware",
+        priority: "Medium",
+      });
 
-      setTitle("");
-      setDescription("");
-      setCategory("Hardware");
-      setPriority("Medium");
-      setMessage("Ticket created successfully.");
+      setSuccess("Ticket created successfully.");
+      await loadTickets();
+      setActivePage("tickets");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function updateTicketStatus(ticketId, status) {
+    clearMessages();
+
+    try {
+      await apiRequest(`/api/tickets/${ticketId}`, {
+        method: "PUT",
+        body: JSON.stringify({ status }),
+      });
+
+      setSuccess("Ticket status updated.");
       await loadTickets();
     } catch (err) {
       setError(err.message);
-    } finally {
-      setLoading(false);
     }
-  };
+  }
 
-  // Delete ticket from MongoDB
-  const deleteTicket = async (id) => {
+  async function deleteTicket(ticketId) {
     if (!window.confirm("Are you sure you want to delete this ticket?")) {
       return;
     }
 
+    clearMessages();
+
     try {
-      setError("");
-      setMessage("");
+      await apiRequest(`/api/tickets/${ticketId}`, {
+        method: "DELETE",
+      });
 
-      await apiRequest(
-        `/api/tickets/${id}`,
-        { method: "DELETE" },
-        token
-      );
-
-      setMessage("Ticket deleted successfully.");
+      setSuccess("Ticket deleted successfully.");
       await loadTickets();
     } catch (err) {
       setError(err.message);
     }
-  };
+  }
 
-  // Update ticket status (staff only)
-  const updateStatus = async (id, status) => {
+  async function handleTroubleshoot(event) {
+    event.preventDefault();
+    clearMessages();
+    setAiResult(null);
+
+    if (!aiIssue.trim()) {
+      setError("Please describe your technical issue first.");
+      return;
+    }
+
+    setAiLoading(true);
+
     try {
-      setError("");
-      setMessage("");
+      const data = await apiRequest("/api/ai/troubleshoot", {
+        method: "POST",
+        body: JSON.stringify({ issue: aiIssue.trim() }),
+      });
 
-      await apiRequest(
-        `/api/tickets/${id}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ status })
-        },
-        token
-      );
+      const normalized = normalizeAIResponse(data);
 
-      setMessage("Ticket status updated.");
-      await loadTickets();
+      setAiResult(normalized);
+
+      if (!normalized.answer && normalized.steps.length === 0) {
+        setError(
+          "The AI service responded, but no readable solution was returned. Please check that your knowledge document is uploaded."
+        );
+      }
     } catch (err) {
       setError(err.message);
+    } finally {
+      setAiLoading(false);
     }
+  }
+
+  async function uploadDocument(event) {
+    event.preventDefault();
+    clearMessages();
+
+    if (!selectedFile) {
+      setError("Please select a PDF or TXT document.");
+      return;
+    }
+
+    if (!isStaff) {
+      setError("Only technicians and administrators can upload documents.");
+      return;
+    }
+
+    const extension = selectedFile.name.split(".").pop().toLowerCase();
+
+    if (!["pdf", "txt"].includes(extension)) {
+      setError("Only PDF and TXT files are supported.");
+      return;
+    }
+
+    if (selectedFile.size > 10 * 1024 * 1024) {
+      setError("The file must be smaller than 10 MB.");
+      return;
+    }
+
+    setUploading(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("document", selectedFile);
+
+      const data = await apiRequest("/api/documents/upload", {
+        method: "POST",
+        body: formData,
+      });
+
+      setSuccess(data.message || "Document uploaded successfully.");
+      setSelectedFile(null);
+
+      const fileInput = document.getElementById("knowledge-file");
+      if (fileInput) fileInput.value = "";
+
+      await loadDocuments();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  const navItems = [
+    { id: "overview", label: "Overview", icon: "⌂" },
+    { id: "create", label: "Create Ticket", icon: "+" },
+    { id: "tickets", label: "My Tickets", icon: "▤" },
+    { id: "ai", label: "AI Assistant", icon: "✧" },
+    { id: "knowledge", label: "Knowledge Base", icon: "▣" },
+  ];
+
+  const openPage = (page) => {
+    clearMessages();
+    setActivePage(page);
   };
 
-  const filteredTickets = tickets.filter((ticket) =>
-    ticket.title.toLowerCase().includes(search.toLowerCase())
-  );
-
-  // Authentication screen
-  if (!token || !user) {
+  if (!token) {
     return (
-      <div style={styles.authPage}>
-        <div style={styles.authCard}>
-          <h1>IT Helpdesk</h1>
-          <p>IT Support Management System</p>
+      <div className="auth-page">
+        <div className="auth-card">
+          <div className="auth-logo">IHA</div>
+          <h1>IT Helpdesk Assistance</h1>
+          <p className="muted">
+            Your intelligent technical support platform
+          </p>
 
-          <h2>
-            {authMode === "login" ? "Welcome Back" : "Create Account"}
-          </h2>
+          {error && <div className="alert error">{error}</div>}
+          {success && <div className="alert success">{success}</div>}
 
-          {error && <p style={styles.error}>{error}</p>}
-          {message && <p style={styles.success}>{message}</p>}
-
-          <form onSubmit={handleAuth} style={styles.form}>
+          <form onSubmit={handleAuth}>
             {authMode === "register" && (
-              <input
-                style={styles.input}
-                type="text"
-                placeholder="Full name"
-                value={authForm.name}
-                onChange={(e) =>
-                  setAuthForm({ ...authForm, name: e.target.value })
-                }
-                required
-              />
+              <label>
+                Full Name
+                <input
+                  type="text"
+                  value={authForm.name}
+                  onChange={(e) =>
+                    setAuthForm({ ...authForm, name: e.target.value })
+                  }
+                  required
+                  placeholder="Enter your name"
+                />
+              </label>
             )}
 
-            <input
-              style={styles.input}
-              type="email"
-              placeholder="Email address"
-              value={authForm.email}
-              onChange={(e) =>
-                setAuthForm({ ...authForm, email: e.target.value })
-              }
-              required
-            />
+            <label>
+              Email Address
+              <input
+                type="email"
+                value={authForm.email}
+                onChange={(e) =>
+                  setAuthForm({ ...authForm, email: e.target.value })
+                }
+                required
+                placeholder="Enter your email"
+              />
+            </label>
 
-            <input
-              style={styles.input}
-              type="password"
-              placeholder="Password (minimum 8 characters)"
-              minLength="8"
-              value={authForm.password}
-              onChange={(e) =>
-                setAuthForm({ ...authForm, password: e.target.value })
-              }
-              required
-            />
+            <label>
+              Password
+              <input
+                type="password"
+                value={authForm.password}
+                onChange={(e) =>
+                  setAuthForm({ ...authForm, password: e.target.value })
+                }
+                required
+                placeholder="Enter your password"
+              />
+            </label>
 
-            <button style={styles.button} type="submit" disabled={loading}>
+            <button className="primary-btn full-btn" disabled={loading}>
               {loading
                 ? "Please wait..."
                 : authMode === "login"
-                  ? "Login"
-                  : "Register"}
+                ? "Login"
+                : "Create Account"}
             </button>
           </form>
 
-          <p>
+          <p className="auth-switch">
             {authMode === "login"
               ? "Don't have an account?"
-              : "Already have an account?"}
-            {" "}
+              : "Already have an account?"}{" "}
             <button
-              type="button"
-              style={styles.linkButton}
+              className="text-btn"
               onClick={() => {
-                setAuthMode(authMode === "login" ? "register" : "login");
-                setError("");
-                setMessage("");
+                clearMessages();
+                setAuthMode(
+                  authMode === "login" ? "register" : "login"
+                );
               }}
             >
-              {authMode === "login" ? "Register here" : "Login here"}
+              {authMode === "login" ? "Register" : "Login"}
             </button>
           </p>
         </div>
@@ -311,253 +476,546 @@ function App() {
     );
   }
 
-  // Main dashboard
   return (
-    <div className="app">
+    <div className="app-shell">
       <aside className="sidebar">
-        <h2>IT Helpdesk</h2>
-        <p>Support Management</p>
+        <div className="brand">
+          <div className="brand-icon">IHA</div>
+          <div>
+            <h2>IT Helpdesk</h2>
+            <span>Assistance Platform</span>
+          </div>
+        </div>
 
-        <nav>
-          <a href="#dashboard">Dashboard</a>
-          <a href="#tickets">My Tickets</a>
-          <a href="#create">Create Ticket</a>
-          <a href="#ai">AI Assistant</a>
+        <div className="sidebar-section">WORKSPACE</div>
+
+        <nav className="navigation">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-item ${
+                activePage === item.id ? "active" : ""
+              }`}
+              onClick={() => openPage(item.id)}
+            >
+              <span className="nav-icon">{item.icon}</span>
+              {item.label}
+            </button>
+          ))}
         </nav>
 
-        <div style={{ marginTop: "30px" }}>
-          <p>{user.name}</p>
-          <p style={{ fontSize: "12px" }}>{user.role}</p>
-          <button type="button" onClick={logout}>
-            Logout
+        <div className="sidebar-bottom">
+          <div className="user-info">
+            <div className="user-avatar">
+              {(user?.name || user?.email || "U")
+                .charAt(0)
+                .toUpperCase()}
+            </div>
+            <div className="user-details">
+              <strong>{user?.name || "User"}</strong>
+              <span>{user?.role || "user"}</span>
+            </div>
+          </div>
+
+          <button className="logout-btn" onClick={logout}>
+            ↪ Logout
           </button>
         </div>
       </aside>
 
-      <main className="main-content">
-        <header id="dashboard">
-          <h1>IT Helpdesk Dashboard</h1>
-          <p>Welcome, {user.name}. Manage your support requests.</p>
+      <main className="main-area">
+        <header className="topbar">
+          <div>
+            <h2>
+              {navItems.find((item) => item.id === activePage)?.label}
+            </h2>
+            <p>Welcome back, {user?.name || "User"}</p>
+          </div>
+          <span className="role-badge">
+            {user?.role || "user"}
+          </span>
         </header>
 
-        {error && <p style={styles.error}>{error}</p>}
-        {message && <p style={styles.success}>{message}</p>}
-
-        <section className="stats">
-          <div className="stat-card">
-            <h3>Total Tickets</h3>
-            <h2>{tickets.length}</h2>
-          </div>
-
-          <div className="stat-card">
-            <h3>Open Tickets</h3>
-            <h2>{tickets.filter((t) => t.status === "Open").length}</h2>
-          </div>
-
-          <div className="stat-card">
-            <h3>In Progress</h3>
-            <h2>{tickets.filter((t) => t.status === "In Progress").length}</h2>
-          </div>
-
-          <div className="stat-card">
-            <h3>Resolved</h3>
-            <h2>{tickets.filter((t) => t.status === "Resolved").length}</h2>
-          </div>
-        </section>
-
-        <section className="form-section" id="create">
-          <h2>Create New Ticket</h2>
-
-          <form onSubmit={addTicket}>
-            <input
-              type="text"
-              placeholder="Issue title (minimum 5 characters)"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              minLength="5"
-              maxLength="120"
-              required
-            />
-
-            <textarea
-              placeholder="Describe your technical issue (minimum 10 characters)"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              minLength="10"
-              maxLength="2000"
-              required
-            />
-
-            <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-            >
-              <option value="Hardware">Hardware</option>
-              <option value="Software">Software</option>
-              <option value="Network">Network</option>
-              <option value="Account Access">Account Access</option>
-              <option value="Other">Other</option>
-            </select>
-
-            <select
-              value={priority}
-              onChange={(e) => setPriority(e.target.value)}
-            >
-              <option value="Low">Low</option>
-              <option value="Medium">Medium</option>
-              <option value="High">High</option>
-              <option value="Critical">Critical</option>
-            </select>
-
-            <button type="submit" disabled={loading}>
-              {loading ? "Saving..." : "Create Ticket"}
-            </button>
-          </form>
-        </section>
-
-        <section className="ticket-section" id="tickets">
-          <h2>Support Tickets</h2>
-
-          <input
-            type="text"
-            placeholder="Search tickets..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-
-          {loading && <p>Loading tickets...</p>}
-
-          <table>
-            <thead>
-              <tr>
-                <th>Issue</th>
-                <th>Category</th>
-                <th>Priority</th>
-                <th>Status</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {filteredTickets.map((ticket) => (
-                <tr key={ticket._id}>
-                  <td>{ticket.title}</td>
-                  <td>{ticket.category}</td>
-                  <td>{ticket.priority}</td>
-                  <td>
-                    {isStaff ? (
-                      <select
-                        value={ticket.status}
-                        onChange={(e) =>
-                          updateStatus(ticket._id, e.target.value)
-                        }
-                      >
-                        <option value="Open">Open</option>
-                        <option value="In Progress">In Progress</option>
-                        <option value="Waiting for User">Waiting for User</option>
-                        <option value="Resolved">Resolved</option>
-                        <option value="Closed">Closed</option>
-                      </select>
-                    ) : (
-                      ticket.status
-                    )}
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      className="delete-btn"
-                      onClick={() => deleteTicket(ticket._id)}
-                    >
-                      Delete
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-
-          {!loading && filteredTickets.length === 0 && (
-            <p>No tickets found. Create your first support ticket!</p>
+        <div className="page-content">
+          {error && (
+            <div className="alert error">
+              {error}
+              <button onClick={() => setError("")}>×</button>
+            </div>
           )}
 
-          <button type="button" onClick={loadTickets}>
-            Refresh Tickets
-          </button>
-        </section>
+          {success && (
+            <div className="alert success">
+              {success}
+              <button onClick={() => setSuccess("")}>×</button>
+            </div>
+          )}
 
-        <section className="ai-section" id="ai">
-          <h2>AI Troubleshooting Assistant</h2>
-          <p>
-            AI troubleshooting integration is the next step.
-          </p>
-          <button type="button" disabled>
-            AI Integration Pending
-          </button>
-        </section>
+          {activePage === "overview" && (
+            <section>
+              <div className="welcome-panel">
+                <div>
+                  <h1>IT Support Dashboard</h1>
+                  <p>
+                    Manage support requests and solve technical problems
+                    with your AI-powered assistant.
+                  </p>
+                  <button
+                    className="primary-btn"
+                    onClick={() => openPage("create")}
+                  >
+                    + Create a Ticket
+                  </button>
+                </div>
+                <div className="welcome-symbol">✧</div>
+              </div>
+
+              <div className="stats-grid">
+                <div className="stat-card">
+                  <span>Total Tickets</span>
+                  <strong>{tickets.length}</strong>
+                </div>
+                <div className="stat-card">
+                  <span>Open Tickets</span>
+                  <strong>
+                    {
+                      tickets.filter(
+                        (t) =>
+                          String(t.status || "Open").toLowerCase() ===
+                          "open"
+                      ).length
+                    }
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <span>In Progress</span>
+                  <strong>
+                    {
+                      tickets.filter(
+                        (t) =>
+                          String(t.status || "").toLowerCase() ===
+                          "in progress"
+                      ).length
+                    }
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <span>Resolved</span>
+                  <strong>
+                    {
+                      tickets.filter(
+                        (t) =>
+                          String(t.status || "").toLowerCase() ===
+                          "resolved"
+                      ).length
+                    }
+                  </strong>
+                </div>
+              </div>
+
+              <div className="quick-actions">
+                <h2>Quick Actions</h2>
+                <div className="quick-grid">
+                  <button onClick={() => openPage("create")}>
+                    <strong>＋</strong>
+                    <span>Create Ticket</span>
+                    <small>Report a technical problem</small>
+                  </button>
+                  <button onClick={() => openPage("tickets")}>
+                    <strong>▤</strong>
+                    <span>View Tickets</span>
+                    <small>Track your support requests</small>
+                  </button>
+                  <button onClick={() => openPage("ai")}>
+                    <strong>✧</strong>
+                    <span>AI Assistant</span>
+                    <small>Get document-based solutions</small>
+                  </button>
+                  <button onClick={() => openPage("knowledge")}>
+                    <strong>▣</strong>
+                    <span>Knowledge Base</span>
+                    <small>View support documents</small>
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {activePage === "create" && (
+            <section className="panel">
+              <h1>Create Support Ticket</h1>
+              <p className="muted">
+                Describe your technical problem so the support team can help.
+              </p>
+
+              <form onSubmit={createTicket} className="form-layout">
+                <label>
+                  Ticket Title
+                  <input
+                    value={ticketForm.title}
+                    onChange={(e) =>
+                      setTicketForm({
+                        ...ticketForm,
+                        title: e.target.value,
+                      })
+                    }
+                    placeholder="Example: Laptop WiFi not working"
+                    required
+                  />
+                </label>
+
+                <label>
+                  Category
+                  <select
+                    value={ticketForm.category}
+                    onChange={(e) =>
+                      setTicketForm({
+                        ...ticketForm,
+                        category: e.target.value,
+                      })
+                    }
+                  >
+                    <option>Hardware</option>
+                    <option>Software</option>
+                    <option>Network</option>
+                    <option>Account</option>
+                    <option>Other</option>
+                  </select>
+                </label>
+
+                <label>
+                  Priority
+                  <select
+                    value={ticketForm.priority}
+                    onChange={(e) =>
+                      setTicketForm({
+                        ...ticketForm,
+                        priority: e.target.value,
+                      })
+                    }
+                  >
+                    <option>Low</option>
+                    <option>Medium</option>
+                    <option>High</option>
+                    <option>Critical</option>
+                  </select>
+                </label>
+
+                <label>
+                  Problem Description
+                  <textarea
+                    rows="6"
+                    value={ticketForm.description}
+                    onChange={(e) =>
+                      setTicketForm({
+                        ...ticketForm,
+                        description: e.target.value,
+                      })
+                    }
+                    placeholder="Explain what happened and what you have already tried..."
+                    required
+                  />
+                </label>
+
+                <button className="primary-btn" disabled={loading}>
+                  {loading ? "Submitting..." : "Submit Ticket"}
+                </button>
+              </form>
+            </section>
+          )}
+
+          {activePage === "tickets" && (
+            <section className="panel">
+              <div className="section-heading">
+                <div>
+                  <h1>Support Tickets</h1>
+                  <p className="muted">
+                    Track and manage your support requests.
+                  </p>
+                </div>
+                <button
+                  className="primary-btn"
+                  onClick={() => openPage("create")}
+                >
+                  + New Ticket
+                </button>
+              </div>
+
+              {tickets.length === 0 ? (
+                <div className="empty-state">
+                  <h3>No tickets found</h3>
+                  <p>Create a ticket to get technical support.</p>
+                </div>
+              ) : (
+                <div className="table-container">
+                  <table className="ticket-table">
+                    <thead>
+                      <tr>
+                        <th>Title</th>
+                        <th>Category</th>
+                        <th>Priority</th>
+                        <th>Status</th>
+                        {isStaff && <th>Actions</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tickets.map((ticket) => (
+                        <tr key={ticket._id || ticket.id}>
+                          <td>
+                            <strong>{ticket.title || "Untitled"}</strong>
+                            <small className="ticket-description">
+                              {ticket.description || ""}
+                            </small>
+                          </td>
+                          <td>{ticket.category || "Other"}</td>
+                          <td>{ticket.priority || "Medium"}</td>
+                          <td>
+                            {isStaff ? (
+                              <select
+                                value={ticket.status || "Open"}
+                                onChange={(e) =>
+                                  updateTicketStatus(
+                                    ticket._id || ticket.id,
+                                    e.target.value
+                                  )
+                                }
+                              >
+                                <option>Open</option>
+                                <option>In Progress</option>
+                                <option>Resolved</option>
+                                <option>Closed</option>
+                              </select>
+                            ) : (
+                              <span className="status-label">
+                                {ticket.status || "Open"}
+                              </span>
+                            )}
+                          </td>
+                          {isStaff && (
+                            <td>
+                              <button
+                                className="delete-btn"
+                                onClick={() =>
+                                  deleteTicket(ticket._id || ticket.id)
+                                }
+                              >
+                                Delete
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <button
+                className="secondary-btn"
+                onClick={loadTickets}
+              >
+                Refresh Tickets
+              </button>
+            </section>
+          )}
+
+          {activePage === "ai" && (
+            <section className="ai-layout">
+              <div className="panel">
+                <h1>AI Troubleshooting Assistant</h1>
+                <p className="muted">
+                  Describe your technical issue. The assistant searches
+                  your uploaded knowledge documents and generates a solution.
+                </p>
+
+                <form onSubmit={handleTroubleshoot}>
+                  <label>
+                    Describe your issue
+                    <textarea
+                      rows="7"
+                      value={aiIssue}
+                      onChange={(e) => setAiIssue(e.target.value)}
+                      placeholder="Example: My laptop connects to WiFi but there is no internet access..."
+                      required
+                    />
+                  </label>
+
+                  <button
+                    className="primary-btn"
+                    disabled={aiLoading}
+                  >
+                    {aiLoading
+                      ? "Searching Knowledge Base..."
+                      : "✧ Get Troubleshooting Solution"}
+                  </button>
+                </form>
+              </div>
+
+              {aiLoading && (
+                <div className="panel">
+                  <p>Analyzing your issue and searching documents...</p>
+                </div>
+              )}
+
+              {aiResult && (
+                <div className="panel answer-panel">
+                  <div className="answer-heading">
+                    <span className="answer-icon">✧</span>
+                    <div>
+                      <h2>{aiResult.title}</h2>
+                      <small>{aiResult.source}</small>
+                    </div>
+                  </div>
+
+                  {aiResult.found === false && (
+                    <p>
+                      No matching solution was found in the available
+                      knowledge documents.
+                    </p>
+                  )}
+
+                  {aiResult.answer && (
+                    <div className="ai-answer-text">
+                      {aiResult.answer}
+                    </div>
+                  )}
+
+                  {aiResult.steps.length > 0 && (
+                    <div className="solution-steps">
+                      <h3>Step-by-Step Solution</h3>
+                      <ol>
+                        {aiResult.steps.map((step, index) => (
+                          <li key={index}>
+                            {typeof step === "string"
+                              ? step
+                              : step.description ||
+                                step.instruction ||
+                                JSON.stringify(step)}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+
+                  {aiResult.sources?.length > 0 && (
+                    <div className="source-list">
+                      <h3>Knowledge Sources</h3>
+                      {aiResult.sources.map((source, index) => (
+                        <p key={index}>
+                          {typeof source === "string"
+                            ? source
+                            : source.documentName ||
+                              source.filename ||
+                              source.name ||
+                              "Knowledge document"}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  {aiResult.cached && (
+                    <small className="muted">
+                      Retrieved from cache.
+                    </small>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {activePage === "knowledge" && (
+            <section className="panel">
+              <h1>Knowledge Base</h1>
+              <p className="muted">
+                Documents used by the AI assistant to answer technical
+                support questions.
+              </p>
+
+              {isStaff ? (
+                <>
+                  <form
+                    onSubmit={uploadDocument}
+                    className="upload-area"
+                  >
+                    <label htmlFor="knowledge-file">
+                      Select a PDF or TXT document
+                    </label>
+                    <input
+                      id="knowledge-file"
+                      type="file"
+                      accept=".pdf,.txt"
+                      onChange={(e) =>
+                        setSelectedFile(e.target.files?.[0] || null)
+                      }
+                    />
+
+                    {selectedFile && (
+                      <p>Selected: {selectedFile.name}</p>
+                    )}
+
+                    <button
+                      className="primary-btn"
+                      disabled={uploading}
+                    >
+                      {uploading
+                        ? "Uploading and processing..."
+                        : "Upload Knowledge Document"}
+                    </button>
+                  </form>
+
+                  <div className="document-list">
+                    <div className="section-heading">
+                      <h2>Uploaded Documents</h2>
+                      <button
+                        className="secondary-btn"
+                        onClick={loadDocuments}
+                      >
+                        Refresh
+                      </button>
+                    </div>
+
+                    {documents.length === 0 ? (
+                      <p className="muted">
+                        No documents are currently listed.
+                      </p>
+                    ) : (
+                      documents.map((doc, index) => (
+                        <div
+                          className="document-item"
+                          key={doc._id || doc.id || index}
+                        >
+                          <span>▤</span>
+                          <div>
+                            <strong>
+                              {doc.originalName ||
+                                doc.filename ||
+                                doc.name ||
+                                "Knowledge Document"}
+                            </strong>
+                            <small>
+                              {doc.status || "Available"}
+                            </small>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="empty-state">
+                  <h3>Staff access required</h3>
+                  <p>
+                    Only technicians and administrators can upload and
+                    manage knowledge documents.
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
       </main>
     </div>
   );
 }
-
-const styles = {
-  authPage: {
-    minHeight: "100vh",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "20px",
-    background: "#f3f4f6",
-    fontFamily: "Arial, sans-serif"
-  },
-  authCard: {
-    width: "100%",
-    maxWidth: "420px",
-    padding: "30px",
-    borderRadius: "12px",
-    background: "#ffffff",
-    boxShadow: "0 5px 25px rgba(0,0,0,0.08)",
-    textAlign: "center"
-  },
-  form: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "14px"
-  },
-  input: {
-    width: "100%",
-    boxSizing: "border-box",
-    padding: "12px",
-    border: "1px solid #d1d5db",
-    borderRadius: "6px",
-    fontSize: "15px"
-  },
-  button: {
-    padding: "12px",
-    border: "none",
-    borderRadius: "6px",
-    background: "#2563eb",
-    color: "#ffffff",
-    fontSize: "16px",
-    cursor: "pointer"
-  },
-  linkButton: {
-    border: "none",
-    background: "none",
-    color: "#2563eb",
-    cursor: "pointer"
-  },
-  error: {
-    padding: "10px",
-    background: "#fee2e2",
-    color: "#991b1b",
-    borderRadius: "6px"
-  },
-  success: {
-    padding: "10px",
-    background: "#dcfce7",
-    color: "#166534",
-    borderRadius: "6px"
-  }
-};
 
 export default App;

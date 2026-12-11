@@ -6,13 +6,14 @@ const authRoutes = require("./routes/authRoutes");
 const ticketRoutes = require("./routes/ticketRoutes");
 const aiRoutes = require("./routes/aiRoutes");
 const apiLimiter = require("./middleware/rateLimiter");
-
+const documentRoutes = require("./routes/documentRoutes");
 const app = express();
 
 app.use(cors());
 app.use(express.json({ limit: "10kb" }));
 app.use("/api/ai", aiRoutes);
 app.use("/api", apiLimiter);
+app.use("/api/documents", documentRoutes);
 
 // Health check
 app.get("/api/health", (req, res) => {

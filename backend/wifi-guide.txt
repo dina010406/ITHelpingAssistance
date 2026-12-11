@@ -1,0 +1,9 @@
+WIFI TROUBLESHOOTING GUIDE
+
+If office WiFi is not working:
+1. Enable WiFi.
+2. Disable airplane mode.
+3. Restart the wireless network adapter.
+4. Forget the saved network and reconnect.
+5. Restart the router if multiple devices are affected.
+6. Contact the IT administrator if the problem continues.
