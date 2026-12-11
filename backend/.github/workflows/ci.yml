@@ -1,0 +1,30 @@
+
+name: IT Helpdesk Backend CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Install and Test Backend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run automated tests
+        working-directory: backend
+        run: npm test
